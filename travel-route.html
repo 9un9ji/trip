@@ -383,7 +383,10 @@ const LS = {
 };
 const MAXP = 20;      // 저장할 수 있는 장소 수
 const EXACT = 12;     // 하루 안에서 이 개수까지는 모든 순서를 비교
+const DEFAULT_KEYS = {kakao: '55d815f12ef5694dcf48efcfdeb034af', odsay: ''};
 let keys = LS.get('tp_keys', {kakao:'', odsay:''});
+if(!keys.kakao) keys.kakao = DEFAULT_KEYS.kakao;
+if(!keys.odsay) keys.odsay = DEFAULT_KEYS.odsay;
 let places = LS.get('tp_places', []);
 let cache = LS.get('tp_cache', {});
 let results = [], plan = null, curDay = 0, map = null, ps = null, overlays = [], line = null;
@@ -471,8 +474,12 @@ function loadKakao(){
   if(!keys.kakao){ loadLeaflet(); return; }
   const s = document.createElement('script');
   s.src = 'https://dapi.kakao.com/v2/maps/sdk.js?appkey=' + encodeURIComponent(keys.kakao) + '&libraries=services&autoload=false';
-  s.onload = () => { try{ kakao.maps.load(initMap); }catch(e){ showMapEmpty(true, '카카오 지도를 켜지 못했어요. 키와 등록한 사이트 주소를 확인해 주세요.'); } };
-  s.onerror = () => showMapEmpty(true, '카카오 지도를 불러오지 못했어요. 키와 등록한 사이트 주소를 확인해 주세요.');
+  // 카카오 지도가 안 뜨면 무료 지도로 대신 보여 줌
+  let done = false;
+  const fallback = () => { if(done || map) return; done = true; $('#pickHint').hidden = false; loadLeaflet(); };
+  setTimeout(fallback, 7000);
+  s.onload = () => { try{ kakao.maps.load(() => { if(done) return; done = true; initMap(); }); }catch(e){ fallback(); } };
+  s.onerror = fallback;
   document.head.appendChild(s);
 }
 function initMap(){
