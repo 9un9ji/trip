@@ -176,8 +176,16 @@ button:disabled{opacity:.55;cursor:default}
 .trip-tx{display:grid}.trip-tx b{font:700 16px var(--font-title)}.trip-tx small{font-size:13px;color:var(--sub);font-weight:600}
 .trip-ed{font-size:13px;color:var(--accent-tx);font-weight:700}
 .grid3{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:14px}
+.plan-head{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;margin:0 0 12px}
+.plan-head .overall{margin:0;text-align:left}
+#btnEdit[aria-pressed=true]{background:var(--butter);border-color:var(--butter)}
+.ed{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center}
+.ed select{height:36px;width:auto;font-size:13px;padding:0 8px;border-radius:999px}
+.small.ic{width:36px;padding:0;display:inline-flex;align-items:center;justify-content:center}
+.small.ic svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round}
+.ed-foot{display:flex;justify-content:center;padding:10px 0 2px}
 .overall{margin:0 0 12px;font:700 17px var(--font-title);text-align:center}
-.overall:empty{display:none}
+#pstatus:empty{display:none}#pstatus{margin:0 0 10px}
 .run-wrap{position:sticky;bottom:12px;z-index:5}
 .run-wrap .status:empty{display:none}
 .run-wrap .status{margin:0 0 8px}
@@ -267,10 +275,11 @@ body{letter-spacing:-.01em}
     </section>
 
     <section id="planBox" class="card" hidden>
-      <p class="overall" id="overall"></p>
+      <div class="plan-head"><p class="overall" id="overall"></p><button class="small" type="button" id="btnEdit" aria-pressed="false">고치기</button></div>
       <div id="tabs" class="tabs" role="tablist"></div>
       <div id="summary" class="summary"></div>
       <p id="warn" class="warn"></p>
+      <p id="pstatus" class="status" role="status"></p>
       <ol id="plan" class="timeline"></ol>
       <p class="note">실제 배차는 노란 버튼에서 확인해요</p>
     </section>
@@ -387,7 +396,7 @@ const isClosed = (pi, d) => { const w = dayWd(d); return w >= 0 && (places[pi].c
 const toMin = v => { const [h, m] = String(v || '10:00').split(':').map(Number); return (h || 0) * 60 + (m || 0); };
 const fmt = t => { const h = Math.floor(t / 60) % 24, m = t % 60; return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0'); };
 const won = n => Number(n || 0).toLocaleString('ko-KR') + '원';
-const setStatus = s => { $('#status').textContent = s || ''; };
+const setStatus = s => { $('#status').textContent = s || ''; const ps = document.getElementById('pstatus'); if(ps) ps.textContent = s || ''; };
 const nDays = () => +$('#days').value || 1;
 function hav(a, b){
   const R = 6371000, r = x => x * Math.PI / 180;
@@ -855,6 +864,7 @@ async function run(){
     days.push({seq: bestOrder(s, mids, e, cost), s, e});
   }
   plan = {days, M, hotel, round};
+  editMode = false;
   curDay = 0;
   renderPlan(); drawMap();
   if(!keys.odsay) setStatus('');
@@ -893,6 +903,63 @@ function dayStats(day){
   });
   return {end: t, move, fare, spots: day.seq.filter((pi, idx) => !(idx === 0 || (idx === day.seq.length - 1 && day.e !== null))).length};
 }
+/* ---------- 일정 고치기 ---------- */
+let editMode = false;
+const lastMid = day => day.e === null ? day.seq.length - 1 : day.seq.length - 2;
+function editHtml(pi, idx, day, k){
+  const first = idx === 1, end = idx === lastMid(day);
+  return `<div class="ed" data-pi="${pi}" data-idx="${idx}">
+    <button class="small ic" type="button" data-up aria-label="앞으로"${first ? ' disabled' : ''}><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+    <button class="small ic" type="button" data-down aria-label="뒤로"${end ? ' disabled' : ''}><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+    <select data-pstay aria-label="머무는 시간">${STAYS.map(s => `<option value="${s}"${s === +places[pi].stay ? ' selected' : ''}>${s ? s + '분' : '잠깐'}</option>`).join('')}</select>
+    ${k > 1 ? `<select data-mv aria-label="다른 날로 옮기기"><option value="">다른 날로</option>${plan.days.map((_, d) => d === curDay ? '' : `<option value="${d}">${d + 1}일차${isClosed(pi, d) ? ' (휴무)' : ''}</option>`).join('')}</select>` : ''}
+    <button class="small" type="button" data-rm>빼기</button></div>`;
+}
+const legCost = (i, j) => i === j ? 0 : (plan.M[i + '-' + j] ? plan.M[i + '-' + j].min : estMin(i, j));
+async function ensureLegs(){
+  for(const day of plan.days){
+    for(let i = 0; i < day.seq.length - 1; i++){
+      const a = day.seq[i], b = day.seq[i + 1], key = a + '-' + b;
+      if(!plan.M[key]){ setStatus('이동 시간 계산 중…'); plan.M[key] = await getLeg(places[a], places[b]); }
+    }
+  }
+  setStatus('');
+}
+async function editDone(){ await ensureLegs(); renderPlan(); drawMap(); }
+$('#plan').addEventListener('click', async e => {
+  const re = e.target.closest('[data-reopt]');
+  if(re){
+    const day = plan.days[curDay], mids = day.seq.slice(1, lastMid(day) + 1);
+    day.seq = bestOrder(day.s, mids, day.e, legCost);
+    return editDone();
+  }
+  const box = e.target.closest('.ed'); if(!box) return;
+  const day = plan.days[curDay], idx = +box.dataset.idx;
+  if(e.target.closest('[data-up]') && idx > 1){ [day.seq[idx - 1], day.seq[idx]] = [day.seq[idx], day.seq[idx - 1]]; return editDone(); }
+  if(e.target.closest('[data-down]') && idx < lastMid(day)){ [day.seq[idx + 1], day.seq[idx]] = [day.seq[idx], day.seq[idx + 1]]; return editDone(); }
+  if(e.target.closest('[data-rm]')){ day.seq.splice(idx, 1); return editDone(); }
+});
+$('#plan').addEventListener('change', e => {
+  const box = e.target.closest('.ed'); if(!box) return;
+  const pi = +box.dataset.pi, idx = +box.dataset.idx;
+  if(e.target.matches('[data-pstay]')){ places[pi].stay = +e.target.value; LS.set('tp_places', places); renderPlan(); return; }
+  if(e.target.matches('[data-mv]') && e.target.value !== ''){
+    const to = plan.days[+e.target.value], from = plan.days[curDay];
+    from.seq.splice(idx, 1);
+    // 옮길 날에서 이동이 가장 적게 늘어나는 자리에 끼워 넣기
+    let bestPos = 1, bestAdd = Infinity;
+    for(let pos = 1; pos <= lastMid(to) + 1; pos++){
+      const a = to.seq[pos - 1], b = to.seq[pos];
+      const add = legCost(a, pi) + (b === undefined ? 0 : legCost(pi, b) - legCost(a, b));
+      if(add < bestAdd){ bestAdd = add; bestPos = pos; }
+    }
+    to.seq.splice(bestPos, 0, pi);
+    const msg = places[pi].name + '을(를) ' + (plan.days.indexOf(to) + 1) + '일차로 옮겼어요';
+    editDone().then(() => { setStatus(msg); setTimeout(() => setStatus(''), 2500); });
+  }
+});
+$('#btnEdit').addEventListener('click', () => { editMode = !editMode; renderPlan(); });
+
 function renderPlan(){
   if(!plan) return;
   const {days, M, hotel} = plan, k = days.length;
@@ -914,7 +981,7 @@ function renderPlan(){
       : (isClosed(pi, curDay) ? '이날 휴무일이에요 · ' : '') + ((kindOf(p) === '식당' && mealTag(t)) ? usedMeal.size && [...usedMeal].pop() + ' · ' : kindOf(p) + ' · ') + (stay ? stay + '분 머물기' : '잠깐 들르기');
     html += `<li class="stop"><div class="tm">${fmt(t)}${stay ? `<small>~${fmt(t + stay)}</small>` : ''}</div>
       <span class="pin${pi === 0 ? ' start' : isH ? ' hotel' : ' k-' + esc(kindOf(p))}">${esc(label)}</span>
-      <div><div class="nm">${esc(p.name)}</div><div class="ad">${esc(desc)}</div></div></li>`;
+      <div><div class="nm">${esc(p.name)}</div><div class="ad">${esc(desc)}</div>${editMode && !isAnchor ? editHtml(pi, idx, day, k) : ''}</div></li>`;
     t += stay;
     if(!last){ const leg = M[pi + '-' + day.seq[idx + 1]]; html += legHtml(leg, p, places[day.seq[idx + 1]]); t += leg.min; }
   });
@@ -922,7 +989,10 @@ function renderPlan(){
   $('#summary').innerHTML = `<div><b>${st.move}분</b><span>이동</span></div>${st.fare ? `<div><b>${won(st.fare)}</b><span>교통비</span></div>` : ''}<div><b>${fmt(st.end)}</b><span>일정 끝</span></div>`;
   const closedHere = day.seq.filter(pi => isClosed(pi, curDay)).map(pi => places[pi].name);
   const late = st.end > toMin($('#endTime').value) ? '희망 마무리 시각보다 ' + (st.end - toMin($('#endTime').value)) + '분 늦어요. 머무는 시간을 줄이거나 하루를 늘려 보세요.' : '';
-  $('#warn').textContent = [closedHere.length ? closedHere.join(', ') + '은(는) ' + dayLabel(curDay) + ' 휴무일이에요. ' + (k > 1 ? '다른 날도 휴무라 옮기지 못했어요.' : '날짜를 바꾸거나 일정에서 빼 보세요.') : '', late].filter(Boolean).join(' ');
+  $('#warn').textContent = [closedHere.length ? closedHere.join(', ') + '은(는) ' + dayLabel(curDay) + ' 휴무일이에요. ' + (k > 1 ? '다른 날로 옮겨 보세요.' : '날짜를 바꾸거나 일정에서 빼 보세요.') : '', late].filter(Boolean).join(' ');
+  $('#btnEdit').textContent = editMode ? '다 고쳤어요' : '고치기';
+  $('#btnEdit').setAttribute('aria-pressed', String(editMode));
+  if(editMode) $('#plan').insertAdjacentHTML('beforeend', `<li class="ed-foot"><button class="small" type="button" data-reopt="1">이 날 최단 순서로 다시 정리</button></li>`);
   $('#tabPlan').disabled = false;
 }
 
@@ -974,7 +1044,7 @@ function showView(v){
   $('#runWrap').hidden = !!isPlan;
   drawMap();
 }
-function planGone(){ plan = null; $('#tabPlan').disabled = true; showView('pick'); }
+function planGone(){ plan = null; editMode = false; $('#tabPlan').disabled = true; showView('pick'); }
 $('#tabPick').addEventListener('click', () => showView('pick'));
 $('#tabPlan').addEventListener('click', () => showView('plan'));
 /* 여행 정보 */
