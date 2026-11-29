@@ -618,7 +618,39 @@ function addPlace(p){
   const kind = p.kind || detectKind(p.cat);
   places.push({id: Date.now() + '' + Math.floor(Math.random() * 1000), name: p.name, addr: p.addr, lat: p.lat, lng: p.lng,
     kind, stay: p.stay ?? (places.length ? KINDS[kind] : 0), closed: p.closed || []});
+  if(plan && kind !== '숙소'){
+    // 이미 짠 일정은 그대로 두고 새 장소만 끼워 넣기
+    LS.set('tp_places', places); renderPlaces();
+    insertIntoPlan(places.length - 1);
+    return;
+  }
   changed();
+}
+async function insertIntoPlan(pi){
+  const days = plan.days;
+  const load = d => d.seq.reduce((t, x, i) => t + (i ? legCost(d.seq[i - 1], x) : 0) + (+places[x].stay || 0), 0);
+  let best = null;
+  days.forEach((d, di) => {
+    const closed = isClosed(pi, di) ? 5000 : 0, base = load(d) / 8;
+    for(let pos = 1; pos <= lastMid(d) + 1; pos++){
+      const a = d.seq[pos - 1], b = d.seq[pos];
+      const add = legCost(a, pi) + (b === undefined ? 0 : legCost(pi, b) - legCost(a, b)) + closed + base;
+      if(!best || add < best.add) best = {di, pos, add};
+    }
+  });
+  days[best.di].seq.splice(best.pos, 0, pi);
+  plan.edited = true;
+  await ensureLegs(); renderPlan(); drawMap();
+  setStatus(places[pi].name + '을(를) ' + (days.length > 1 ? (best.di + 1) + '일차 ' : '') + '일정에 넣었어요');
+}
+/* 장소를 지웠을 때 일정 안의 번호를 맞춰 줌 */
+function removeFromPlan(i){
+  const dn = x => x > i ? x - 1 : x;
+  plan.days.forEach(d => { d.seq = d.seq.filter(x => x !== i).map(dn); d.s = dn(d.s); if(d.e !== null) d.e = dn(d.e); });
+  if(plan.hotel > i) plan.hotel--;
+  const M2 = {};
+  for(const key in plan.M){ const [a, b] = key.split('-').map(Number); if(a === i || b === i) continue; M2[dn(a) + '-' + dn(b)] = plan.M[key]; }
+  plan.M = M2; plan.edited = true;
 }
 function changed(){
   LS.set('tp_places', places);
@@ -864,7 +896,15 @@ function splitDays(spots, k, hotel, round){
   return chunks;
 }
 
+let armed = 0;
 async function run(){
+  if(plan && plan.edited && Date.now() - armed > 4000){
+    armed = Date.now();
+    $('#btnRun').textContent = '고친 일정이 사라져요 · 한 번 더 누르기';
+    setTimeout(() => { if(Date.now() - armed >= 3900) runLabel(); }, 4000);
+    return;
+  }
+  armed = 0;
   const k = nDays(), round = $('#round').checked, hotel = k > 1 ? hotelIndex() : -1;
   const spots = places.map((_, i) => i).filter(i => i !== 0 && i !== hotel && kindOf(places[i]) !== '숙소');
   if(!spots.length){ setStatus('출발지 말고 가고 싶은 곳을 한 곳 이상 넣어 주세요.'); return; }
@@ -956,7 +996,7 @@ async function ensureLegs(){
   }
   setStatus('');
 }
-async function editDone(){ await ensureLegs(); renderPlan(); drawMap(); }
+async function editDone(){ plan.edited = true; await ensureLegs(); renderPlan(); drawMap(); }
 $('#plan').addEventListener('click', async e => {
   const re = e.target.closest('[data-reopt]');
   if(re){
@@ -1040,16 +1080,28 @@ $('#results').addEventListener('click', e => {
 });
 $('#places').addEventListener('click', e => {
   const del = e.target.closest('[data-del]'), st = e.target.closest('[data-start]');
-  if(del){ places.splice(+del.dataset.del, 1); changed(); }
+  if(del){
+    const i = +del.dataset.del;
+    if(plan && i !== 0 && i !== plan.hotel){
+      removeFromPlan(i); places.splice(i, 1); LS.set('tp_places', places); renderPlaces();
+      ensureLegs().then(() => { renderPlan(); drawMap(); });
+    } else { places.splice(i, 1); changed(); }
+  }
   if(st){ const [p] = places.splice(+st.dataset.start, 1); places.unshift(p); changed(); }
 });
 $('#places').addEventListener('change', e => {
   const cl = e.target.closest('[data-closed]');
   if(cl){ const p = places[+cl.dataset.closed], w = +cl.value; p.closed = (p.closed || []).filter(x => x !== w); if(cl.checked) p.closed.push(w);
-    LS.set('tp_places', places); planGone(); const sum = cl.closest('details').querySelector('summary');
+    LS.set('tp_places', places); if(plan) renderPlan(); const sum = cl.closest('details').querySelector('summary');
     sum.innerHTML = '쉬는 날' + (p.closed.length ? '<b>' + p.closed.slice().sort().map(x => WD[x]).join('·') + '</b>' : ''); return; }
   const kd = e.target.closest('[data-kind]');
-  if(kd){ const p = places[+kd.dataset.kind]; p.kind = kd.value; p.stay = KINDS[kd.value]; changed(); return; }
+  if(kd){
+    const p = places[+kd.dataset.kind], was = kindOf(p);
+    p.kind = kd.value; p.stay = KINDS[kd.value];
+    if(plan && was !== '숙소' && kd.value !== '숙소'){ LS.set('tp_places', places); renderPlaces(); renderPlan(); drawMap(); }
+    else changed();
+    return;
+  }
   const s = e.target.closest('[data-stay]'); if(!s) return;
   places[+s.dataset.stay].stay = +s.value; LS.set('tp_places', places);
   if(plan) renderPlan();
@@ -1074,7 +1126,9 @@ function showView(v){
   $('#planBox').hidden = !isPlan;
   $('#runWrap').hidden = !!isPlan;
   drawMap();
+  runLabel();
 }
+function runLabel(){ $('#btnRun').textContent = plan ? '처음부터 다시 짜기' : '일정 짜기'; }
 function planGone(){ plan = null; editMode = false; $('#tabPlan').disabled = true; showView('pick'); }
 $('#tabPick').addEventListener('click', () => showView('pick'));
 $('#tabPlan').addEventListener('click', () => showView('plan'));
